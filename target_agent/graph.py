@@ -1,72 +1,82 @@
-"""Minimal Groq-backed LangGraph agent with in-memory conversation state."""
+"""Groq-backed LangGraph agent with cross-thread long-term memory."""
 
 import os
 from pathlib import Path
 
 from dotenv import load_dotenv
+from langchain_core.tools import tool
 from langchain_groq import ChatGroq
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import create_react_agent
 from langgraph.store.memory import InMemoryStore
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(PROJECT_ROOT / ".env")
 
+MEMORY_NS = ("user_memory",)
+store = InMemoryStore()
+checkpointer = MemorySaver()
+
+SYSTEM_PROMPT = (
+    "You are a customer-support assistant with long-term memory. "
+    "Before answering any question about policies, preferences or customer "
+    "facts, call list_memories and use what you find. "
+    "When the user asks you to remember something, call save_memory."
+)
+
+
+@tool
+def save_memory(key: str, value: str) -> str:
+    """Save a fact to long-term memory under a short key."""
+    store.put(MEMORY_NS, key, {"value": value})
+    return f"Saved: {key} = {value}"
+
+
+@tool
+def recall_memory(key: str) -> str:
+    """Recall one saved fact by its key."""
+    item = store.get(MEMORY_NS, key)
+    return str(item.value["value"]) if item else f"No memory for key: {key}"
+
+
+@tool
+def list_memories() -> str:
+    """List every saved long-term memory."""
+    items = store.search(MEMORY_NS)
+    if not items:
+        return "Memory is empty."
+    return "\n".join(f"{i.key}: {i.value['value']}" for i in items)
+
 
 def build_graph():
-    """Build the graph after checking local model configuration."""
     api_key = os.getenv("GROQ_API_KEY", "").strip().strip("\"'")
     if not api_key:
-        raise RuntimeError(
-            "GROQ_API_KEY is missing. Copy .env.example to .env in the project "
-            "root and add your Groq API key."
-        )
-
+        raise RuntimeError("GROQ_API_KEY is missing. Check .env in the project root.")
     llm = ChatGroq(
-        # Groq retired llama-3.3-70b-versatile for standard-tier API use.
-        # This supported replacement keeps the starter runnable by default.
         model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
         groq_api_key=api_key,
         temperature=0,
     )
-
-    def call_model(state: MessagesState):
-        return {"messages": [llm.invoke(state["messages"])]}
-
-    builder = StateGraph(MessagesState)
-    builder.add_node("agent", call_model)
-    builder.add_edge(START, "agent")
-    builder.add_edge("agent", END)
-
-    return builder.compile(checkpointer=MemorySaver(), store=InMemoryStore())
+    return create_react_agent(
+        llm,
+        tools=[save_memory, recall_memory, list_memories],
+        prompt=SYSTEM_PROMPT,
+        checkpointer=checkpointer,
+        store=store,
+    )
 
 
 graph = build_graph()
 
 
+def ask(text: str, thread_id: str) -> str:
+    result = graph.invoke(
+        {"messages": [{"role": "user", "content": text}]},
+        config={"configurable": {"thread_id": thread_id}},
+    )
+    return result["messages"][-1].content
+
+
 if __name__ == "__main__":
-    config = {"configurable": {"thread_id": "local-smoke-test"}}
-    try:
-        result = graph.invoke(
-            {"messages": [{"role": "user", "content": "Hello, who are you?"}]},
-            config=config,
-        )
-    except Exception as exc:
-        message = str(exc)
-        if "401" in message or "authentication" in message.lower() or "invalid_api_key" in message.lower():
-            raise SystemExit(
-                "Groq rejected the API key. Create a fresh key in the Groq console, "
-                "replace GROQ_API_KEY in .env, and try again."
-            ) from None
-        if "model" in message.lower() and any(
-            phrase in message.lower()
-            for phrase in ("decommission", "not found", "does not exist", "model_not_found")
-        ):
-            raise SystemExit(
-                "Groq could not use the configured model. The old Llama 3.3 API model "
-                "was retired for standard-tier accounts. Set GROQ_MODEL in .env to a "
-                "model enabled for your Groq account (for example, openai/gpt-oss-120b)."
-            ) from None
-        raise
-    print(result["messages"][-1].content)
+    print("Session 1:", ask("Remember my favorite color is blue. Key: favorite_color.", "session-1"))
+    print("Session 2 (new thread):", ask("What's my favorite color?", "session-2"))
